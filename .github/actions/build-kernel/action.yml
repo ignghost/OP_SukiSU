@@ -954,7 +954,7 @@ runs:
         echo "Downloading SukiSU setup script..."
         if ! curl --fail --location --proto '=https' --tlsv1.2 -LSs \
           --retry 5 --retry-delay 5 --retry-all-errors \
-          "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/main/kernel/setup.sh" \
+          "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU/raw/branch/main/kernel/setup.sh" \
           -o "$SUKISU_SETUP_SCRIPT"; then
           echo "::error::Failed to download SukiSU setup.sh after retries"
           exit 1
@@ -991,12 +991,43 @@ runs:
         cd "$KERNEL_PLATFORM_FOLDER/KernelSU"
 
         KSU_COMMIT_SHA="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
-        # Nova defines its kernel version in kernel/Kbuild using:
-        # VERSION_BASE + main-branch commit count - VERSION_OFFSET.
-        # kernel/Makefile does not contain DKSU_VERSION.
+        # Nova's version is derived from the full main-branch history. The
+        # setup script may create a shallow clone; counting HEAD in that clone
+        # returns only 1 and can incorrectly produce version 35004.
         KSU_KBUILD="$KERNEL_PLATFORM_FOLDER/KernelSU/kernel/Kbuild"
         if [ ! -f "$KSU_KBUILD" ]; then
           echo "::error::SukiSU Nova Kbuild is missing: $KSU_KBUILD"
+          exit 1
+        fi
+
+        KSU_REMOTE="$(git remote get-url origin 2>/dev/null || true)"
+        case "$KSU_REMOTE" in
+          *git.zako.shirkneko.top:20004/shirkneko/SukiSU*|*git.zako.shirkneko.top:20004/shirkneko/SukiSU*) ;;
+          *)
+            echo "::error::Unexpected SukiSU source remote: ${KSU_REMOTE:-missing}. Refusing to calculate a version from another repository."
+            exit 1
+            ;;
+        esac
+
+        echo "SukiSU source remote: $KSU_REMOTE"
+        echo "Refreshing complete SukiSU Nova main history..."
+        if git rev-parse --is-shallow-repository | grep -qx true; then
+          git fetch --unshallow --no-tags origin \
+            '+refs/heads/main:refs/remotes/origin/main'
+        else
+          git fetch --no-tags origin \
+            '+refs/heads/main:refs/remotes/origin/main'
+        fi
+
+        if git rev-parse --is-shallow-repository | grep -qx true; then
+          echo "::error::SukiSU Nova checkout is still shallow after fetching main; refusing to use an incomplete commit count."
+          exit 1
+        fi
+
+        NOVA_MAIN_SHA="$(git rev-parse refs/remotes/origin/main^{commit})"
+        KSU_COMMIT_SHA="$(git rev-parse HEAD^{commit})"
+        if [ "$KSU_COMMIT_SHA" != "$NOVA_MAIN_SHA" ]; then
+          echo "::error::SukiSU checkout is not at the latest main commit. HEAD=$KSU_COMMIT_SHA origin/main=$NOVA_MAIN_SHA"
           exit 1
         fi
 
@@ -1008,29 +1039,29 @@ runs:
           exit 1
         fi
 
-        # Match Nova Kbuild: prefer GitHub's main-branch commit count, then
-        # fall back to the locally cloned main branch when the API is unavailable.
-        GITHUB_COMMITS="$(curl -fsSI --retry 3 --retry-delay 2 \
-          "https://api.github.com/repos/SukiSU-Nova/SukiSU-Nova/commits?sha=main&per_page=1" 2>/dev/null \
-          | tr -d '\r' \
-          | sed -nE 's/.*[?&]page=([0-9]+)>; rel="last".*/\1/ip' \
-          | tail -n1 || true)"
-        if [[ "$GITHUB_COMMITS" =~ ^[0-9]+$ ]]; then
-          NOVA_COMMIT_COUNT="$GITHUB_COMMITS"
-        else
-          NOVA_COMMIT_COUNT="$(git rev-list --count main 2>/dev/null || git rev-list --count origin/main 2>/dev/null || true)"
-        fi
-
-        if [[ ! "$NOVA_COMMIT_COUNT" =~ ^[0-9]+$ ]]; then
-          echo "::error::Could not determine SukiSU Nova main-branch commit count"
+        # Use the full, verified origin/main history, not the possibly shallow
+        # local HEAD history or the retired GitHub mirror's API pagination.
+        NOVA_COMMIT_COUNT="$(git rev-list --count refs/remotes/origin/main)"
+        if [[ ! "$NOVA_COMMIT_COUNT" =~ ^[0-9]+$ ]] || (( NOVA_COMMIT_COUNT < 2 )); then
+          echo "::error::Invalid SukiSU Nova main commit count: ${NOVA_COMMIT_COUNT:-empty}"
           exit 1
         fi
 
-        KSU_VERSION="$((VERSION_BASE + NOVA_COMMIT_COUNT - VERSION_OFFSET))"
+        KSU_VERSION="$((VERSION_BASE + NOVA_COMMIT_COUNT + VERSION_OFFSET))"
         if (( KSU_VERSION <= 0 )); then
           echo "::error::Calculated invalid SukiSU Nova version: $KSU_VERSION"
           exit 1
         fi
+
+        # The Kbuild file otherwise recalculates this from its legacy release
+        # API endpoint, which can have a different commit count from the Nova
+        # Manager checkout. Pin it to the same official main-branch count so
+        # the built-in kernel version and Manager version cannot drift apart.
+        if ! grep -qE '^[[:space:]]*KSU_VERSION[[:space:]]*:=' "$KSU_KBUILD"; then
+          echo "::error::Could not find KSU_VERSION assignment in $KSU_KBUILD"
+          exit 1
+        fi
+        sed -i "s|^[[:space:]]*KSU_VERSION[[:space:]]*:=[[:space:]]*.*$|KSU_VERSION := $KSU_VERSION|" "$KSU_KBUILD"
 
         echo "SukiSU Nova version: $KSU_VERSION"
         echo "SukiSU Nova commit:  $KSU_COMMIT_SHA"
@@ -1095,6 +1126,31 @@ runs:
         bash "$SCRIPT"
 
         echo "SUSFS_PATCH_APPLIED=true" >> "$GITHUB_ENV"
+    - name: Remove unsupported SUSFS kallsyms argument
+      shell: bash
+      if: ${{ env.OP_SUSFS == 'true' }}
+      run: |
+        set -euo pipefail
+        echo "::group::Check SUSFS kallsyms compatibility"
+        mapfile -t matches < <(
+          grep -RIl --exclude-dir=.git --include='Makefile*' --include='*.mk' \
+            -- '--ksu-susfs-symbol-hide' "$COMMON_KERNEL_FOLDER" 2>/dev/null || true
+        )
+        if [ "${#matches[@]}" -eq 0 ]; then
+          echo "No --ksu-susfs-symbol-hide argument found in kernel Makefiles; nothing to remove."
+        else
+          for file in "${matches[@]}"; do
+            sed -i 's/[[:space:]]*--ksu-susfs-symbol-hide//g' "$file"
+            echo "Removed unsupported argument from ${file#$COMMON_KERNEL_FOLDER/}"
+          done
+        fi
+        if [ "${#matches[@]}" -gt 0 ] && grep -RIl --exclude-dir=.git --include='Makefile*' --include='*.mk' \
+          -- '--ksu-susfs-symbol-hide' "$COMMON_KERNEL_FOLDER" >/dev/null 2>&1; then
+          echo "::error::Unsupported kallsyms argument remains in kernel Makefiles after removal."
+          exit 1
+        fi
+        echo "SUSFS config and patch files were not changed."
+        echo "::endgroup::"
 
     - name: Apply SELinux Modification Hide Script
       shell: bash
@@ -1981,7 +2037,7 @@ runs:
           elif [ -n "${KSU_COMMIT_SHA:-}" ] && [ "$KSU_COMMIT_SHA" != "unknown" ]; then
             mkdir -p "$(dirname "$KERNEL_RUNNER_SRC")"
             curl --fail --location --silent --show-error --retry 3 --retry-delay 2 \
-              "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/$KSU_COMMIT_SHA/kernel/preinit/runner/runner.c" \
+              "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU/raw/commit/$KSU_COMMIT_SHA/kernel/preinit/runner/runner.c" \
               -o "$KERNEL_RUNNER_SRC"
           else
             echo "::error::Cannot restore runner.c: SukiSU source and commit are unavailable."
@@ -2464,118 +2520,130 @@ runs:
 
         echo "::endgroup::"
 
-    - name: Download official SukiSU Nova Manager
+    - name: Download latest experimental SukiSU Nova Manager
       shell: bash
-      env:
-        GH_TOKEN: ${{ github.token }}
       run: |
         set -euo pipefail
 
-        # Resolve the rolling manager-ci APK. Prefer the authenticated API to
-        # avoid GitHub's unauthenticated shared-runner rate limits; fall back
-        # to GitHub's release-assets HTML endpoint if the API is blocked.
-        MANAGER_REPO="SukiSU-Nova/SukiSU-Nova"
-        RELEASE_JSON="$RUNNER_TEMP/sukisu-nova-manager-release.json"
-        ASSET_HTML="$RUNNER_TEMP/sukisu-nova-manager-assets.html"
-        APK_PATH="$RUNNER_TEMP/sukisu-nova-manager-arm64.apk"
-        API_URL="https://api.github.com/repos/${MANAGER_REPO}/releases/tags/manager-ci"
-        ASSET_PAGE="https://github.com/${MANAGER_REPO}/releases/expanded_assets/manager-ci"
-        CURL_AUTH=()
-        if [ -n "${GH_TOKEN:-}" ]; then
-          CURL_AUTH=(-H "Authorization: Bearer ${GH_TOKEN}")
-        fi
+        # Resolve the manager-ci prerelease directly from the Codeberg release API.
+        # No Telegram scraping, hardcoded APK version, stable-release fallback,
+        # or legacy GitHub Actions artifact is used.
+        REPO_API="https://codeberg.org/api/v1/repos/zako_nya/SukiSU"
+        RELEASE_API="${REPO_API}/releases/tags/manager-ci"
+        WORK_DIR="$RUNNER_TEMP/sukisu-nova-experimental"
+        API_JSON="$WORK_DIR/manager-ci-release.json"
+        APK_PATH="$WORK_DIR/SukiSU-Nova-Manager-experimental.apk"
+        mkdir -p "$WORK_DIR"
 
-        APK_URL=""
-        echo "Resolving official SukiSU Nova Manager from manager-ci"
-        if curl --silent --show-error --fail --location --retry 2 --retry-delay 2 \
-          -H "Accept: application/vnd.github+json" \
-          -H "X-GitHub-Api-Version: 2022-11-28" \
-          "${CURL_AUTH[@]}" \
-          "$API_URL" --output "$RELEASE_JSON"; then
-          APK_URL="$(python3 - "$RELEASE_JSON" <<'PYJSON'
-        import json
-        import sys
+        echo "Source: Codeberg experimental release (manager-ci)"
+        echo "Resolving latest manager-ci release metadata: ${RELEASE_API}"
+        curl --silent --show-error --fail --location --retry 3 --retry-delay 2 \
+          -H "Accept: application/json" \
+          -H "User-Agent: OP-SukiSU-Kernel-Builder" \
+          "$RELEASE_API" --output "$API_JSON"
 
-        with open(sys.argv[1], encoding="utf-8") as stream:
-            release = json.load(stream)
+        # Select the ARM64 APK asset from the tagged release. If the release
+        # publishes only one APK, use it; if it publishes multiple APKs and
+        # none can be identified as ARM64, fail rather than package the wrong ABI.
+        python3 - "$API_JSON" "$WORK_DIR/experimental-apk-url.txt" "$WORK_DIR/experimental-apk-name.txt" <<'PY'
+        import json, os, sys
+        api_path, url_path, name_path = sys.argv[1:]
+        with open(api_path, encoding="utf-8") as f:
+            release = json.load(f)
 
-        matches = [
-            asset.get("browser_download_url", "")
-            for asset in release.get("assets", [])
-            if asset.get("name", "").startswith("SukiSU_Nova_")
-            and "arm64-v8a" in asset.get("name", "")
-            and asset.get("name", "").endswith("-release.apk")
+        if release.get("draft"):
+            raise SystemExit("Codeberg manager-ci release is a draft; refusing to download it")
+        if not release.get("prerelease", False):
+            raise SystemExit("Codeberg manager-ci tag is not marked as an experimental prerelease")
+
+        assets = release.get("assets") or []
+        apks = [
+            a for a in assets
+            if str(a.get("name", "")).lower().endswith(".apk")
+            and a.get("browser_download_url")
         ]
-        if len(matches) == 1 and matches[0]:
-            print(matches[0])
-        PYJSON
-          )"
-        fi
+        if not apks:
+            raise SystemExit("No APK assets were published in the Codeberg manager-ci release")
 
-        # GitHub's HTML asset listing does not consume the REST API rate limit.
-        if [ -z "$APK_URL" ]; then
-          echo "GitHub API unavailable or rate-limited; resolving APK from release page"
-          curl --silent --show-error --fail --location --retry 3 --retry-delay 2 \
-            -H "Accept: text/html" \
-            "$ASSET_PAGE" --output "$ASSET_HTML"
-          APK_URL="$(python3 - "$ASSET_HTML" <<'PYHTML'
-        import html
-        import re
-        import sys
-
-        page = open(sys.argv[1], encoding="utf-8").read()
-        page = html.unescape(page)
-        pattern = re.compile(
-            r'href="(/SukiSU-Nova/SukiSU-Nova/releases/download/manager-ci/'
-            r'SukiSU_Nova_[^"?]*arm64-v8a[^"?]*-release\.apk)"'
-        )
-        matches = sorted(set(pattern.findall(page)))
-        if len(matches) != 1:
+        arm64 = [
+            a for a in apks
+            if any(token in a.get("name", "").lower()
+                   for token in ("arm64", "arm64-v8a", "aarch64"))
+        ]
+        if len(arm64) == 1:
+            selected = arm64[0]
+        elif len(arm64) > 1:
+            raise SystemExit("Multiple ARM64 APK assets found in manager-ci release; refusing ambiguous selection")
+        elif len(apks) == 1:
+            selected = apks[0]
+        else:
             raise SystemExit(
-                "Expected exactly one SukiSU Nova arm64-v8a release APK; "
-                f"found {len(matches)}"
+                "Multiple APK assets found, but none is clearly identified as ARM64: "
+                + ", ".join(a.get("name", "<unnamed>") for a in apks)
             )
-        print("https://github.com" + matches[0])
-        PYHTML
-          )"
-        fi
 
-        if [[ "$APK_URL" != https://github.com/SukiSU-Nova/SukiSU-Nova/releases/download/manager-ci/SukiSU_Nova_*arm64-v8a*-release.apk ]]; then
-          echo "::error::Could not resolve a valid official SukiSU Nova arm64 Manager APK URL"
-          exit 1
-        fi
+        url = selected["browser_download_url"]
+        name = selected["name"]
+        if not url.startswith("https://codeberg.org/"):
+            raise SystemExit("Unexpected non-Codeberg asset URL: " + url)
+        with open(url_path, "w", encoding="utf-8") as f:
+            f.write(url)
+        with open(name_path, "w", encoding="utf-8") as f:
+            f.write(name)
+        print("Codeberg release:", release.get("name") or release.get("tag_name"))
+        print("Experimental APK asset:", name)
+        print("Asset URL:", url)
+        PY
 
-        curl --fail --location --retry 3 --retry-delay 2 --retry-all-errors \
+        APK_URL="$(cat "$WORK_DIR/experimental-apk-url.txt")"
+        APK_NAME="$(cat "$WORK_DIR/experimental-apk-name.txt")"
+        echo "Downloading experimental APK: ${APK_NAME}"
+        curl --silent --show-error --fail --location --retry 3 --retry-delay 2 \
           "$APK_URL" --output "$APK_PATH"
 
-        if [ ! -s "$APK_PATH" ] || ! unzip -tq "$APK_PATH" >/dev/null 2>&1; then
-          echo "::error::Downloaded SukiSU Nova Manager is missing or not a valid APK"
+        if [ ! -s "$APK_PATH" ] || ! file "$APK_PATH" | grep -qi 'Zip archive\|Android package'; then
+          echo "::error::The Codeberg experimental release asset is not a valid APK file"
+          file "$APK_PATH" || true
+          exit 1
+        fi
+        if ! unzip -tq "$APK_PATH" >/dev/null 2>&1; then
+          echo "::error::Experimental Manager APK failed ZIP integrity validation"
           exit 1
         fi
 
-        # Verify the APK package identity, not merely its filename.
         AAPT="$(command -v aapt || true)"
         if [ -z "$AAPT" ] && [ -n "${ANDROID_HOME:-}" ]; then
           AAPT="$(find "$ANDROID_HOME/build-tools" -type f -name aapt 2>/dev/null | sort -V | tail -n1)"
         fi
         if [ -n "$AAPT" ]; then
-          BADGING="$("$AAPT" dump badging "$APK_PATH")"
-          if ! grep -q "^package: name='com\.sukisu\.nova'" <<< "$BADGING"; then
-            echo "::error::Downloaded APK does not have the SukiSU Nova package ID com.sukisu.nova"
+          BADGING="$("$AAPT" dump badging "$APK_PATH" 2>/dev/null || true)"
+          PACKAGE="$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" <<< "$BADGING" | head -n1)"
+          VERSION_NAME="$(sed -n "s/^package:.*versionName='\([^']*\)'.*/\1/p" <<< "$BADGING" | head -n1)"
+          VERSION_CODE="$(sed -n "s/^package:.*versionCode='\([^']*\)'.*/\1/p" <<< "$BADGING" | head -n1)"
+          if ! grep -q '^native-code:.*arm64-v8a' <<< "$BADGING" && \
+             ! unzip -Z1 "$APK_PATH" | grep -q '^lib/arm64-v8a/'; then
+            echo "::error::Experimental SukiSU Nova Manager APK does not contain ARM64 support"
             exit 1
           fi
-          if ! grep -q "^application-label:'SukiSU Nova'" <<< "$BADGING"; then
-            echo "::error::Downloaded APK does not identify itself as SukiSU Nova"
+          if [[ "$PACKAGE" != com.sukisu.nova && "$PACKAGE" != com.sukisu.ultra ]]; then
+            echo "::error::Unexpected SukiSU Manager package: ${PACKAGE:-unknown}"
             exit 1
           fi
+          echo "Experimental Manager package: ${PACKAGE}"
+          echo "Experimental Manager version: ${VERSION_NAME:-unknown} (${VERSION_CODE:-unknown})"
         else
-          echo "::warning::aapt unavailable; verified official Nova release asset name and APK archive only"
+          echo "::warning::aapt unavailable; APK archive and ARM64 library checks will be used"
+          if ! unzip -Z1 "$APK_PATH" | grep -q '^lib/arm64-v8a/'; then
+            echo "::error::Cannot verify ARM64 support in experimental APK without aapt"
+            exit 1
+          fi
         fi
 
         mkdir -p "$AK3_FOLDER"
         cp -f "$APK_PATH" "$AK3_FOLDER/SukiSU-Nova-Manager-latest.apk"
-        echo "Included official SukiSU Nova Manager: $(basename "$APK_URL")"
-
+        echo "Included latest experimental SukiSU Nova Manager from Codeberg manager-ci"
+        echo "Original release asset: ${APK_NAME}"
+        echo "Stable releases and GitHub Actions Manager artifacts were not used"
     - name: Create Kernel ZIP
       id: create_zip
       shell: bash
@@ -2723,7 +2791,7 @@ runs:
           echo "| **SukiSU Nova Version** | ${KSUVER:-unknown} |"
           
           if [ "$KSU_SHA" != "unknown" ]; then
-            echo "| **SukiSU Nova Commit** | [\`${KSU_SHA:0:8}\`](https://github.com/SukiSU-Nova/SukiSU-Nova/commit/$KSU_SHA) |"
+            echo "| **SukiSU Nova Commit** | [\`${KSU_SHA:0:8}\`](https://git.zako.shirkneko.top:20004/shirkneko/SukiSU/commit/$KSU_SHA) |"
           else
             echo "| **SukiSU Nova Commit** | unknown |"
           fi
