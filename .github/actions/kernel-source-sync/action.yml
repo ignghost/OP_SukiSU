@@ -188,13 +188,46 @@ runs:
                         extract_cmd = f"{source} tar -I 'pigz -p {NPROC} -b 256' -x --record-size=1M --no-same-owner -C {path} {strip}"
                         subprocess.run(extract_cmd, shell=True, check=True)
                     else:
-                        direct_file = f"dynamic_file.tar.gz"
-                        archive_path = os.path.join(shm_workspace, direct_file)
-                        aria_cmd = f"aria2c -x16 -s16 -k1M -j16 --allow-overwrite=true --retry-wait=5 --max-tries=10 -d {shm_workspace} -o {direct_file} {aria_quiet_flags} {aria2_headers} '{url}'"
-                        if DEBUG: print(f"  [DIRECT] Fetching: {url}")
-                        subprocess.run(aria_cmd, shell=True, check=True, capture_output=not DEBUG)
-                        extract_cmd = f"tar -I 'pigz -p {NPROC} -b 256' -x --record-size=1M -f {archive_path} -C {path} {strip}"
-                        subprocess.run(extract_cmd, shell=True, check=True)
+                        # CodeLinaro's GitLab archive endpoints can reject bulk archive
+                        # downloads (aria2 reports HTTP 4xx as exit code 22). Fetch the
+                        # exact manifest revision through Git instead; this avoids the
+                        # flaky /-/archive endpoint and does not change the pinned source.
+                        if "git.codelinaro.org" in url:
+                            repo_url = url.split("/-/archive/", 1)[0]
+                            repo_dir = os.path.join(shm_workspace, "git-source")
+                            os.makedirs(repo_dir, exist_ok=True)
+                            subprocess.run(["git", "init", "-q", repo_dir], check=True)
+                            subprocess.run(["git", "-C", repo_dir, "remote", "add", "origin", repo_url], check=True)
+                            fetch_cmd = ["git", "-C", repo_dir, "-c", "http.version=HTTP/1.1", "fetch", "--depth=1", "origin", rev]
+                            if DEBUG: print(f"  [GIT FALLBACK] Fetching exact CodeLinaro revision {rev} from {repo_url}")
+                            fetch = subprocess.run(fetch_cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                            if fetch.returncode != 0:
+                                # Some older GitLab servers do not advertise shallow
+                                # fetches by object id; retry the same exact revision
+                                # without shallow mode before failing the project.
+                                fetch_cmd = ["git", "-C", repo_dir, "-c", "http.version=HTTP/1.1", "fetch", "origin", rev]
+                                fetch = subprocess.run(fetch_cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                            if fetch.returncode != 0:
+                                raise RuntimeError(f"Git fetch failed for {repo_url}@{rev}: {fetch.stderr.strip()}")
+                            archive = subprocess.Popen(["git", "-C", repo_dir, "archive", "FETCH_HEAD"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                            # `git archive` writes repository files at archive root,
+                            # unlike GitLab's wrapper-directory tarball, so do not strip
+                            # a path component here.
+                            tar_cmd = ["tar", "-x", "--no-same-owner", "-C", path]
+                            extract = subprocess.run(tar_cmd, stdin=archive.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                            archive.stdout.close()
+                            archive_stderr = archive.stderr.read().decode(errors="replace") if archive.stderr else ""
+                            archive_rc = archive.wait()
+                            if extract.returncode != 0 or archive_rc != 0:
+                                raise RuntimeError(f"Git archive extraction failed for {name}: {extract.stderr.strip()} {archive_stderr}")
+                        else:
+                            direct_file = f"dynamic_file.tar.gz"
+                            archive_path = os.path.join(shm_workspace, direct_file)
+                            aria_cmd = f"aria2c -x16 -s16 -k1M -j16 --allow-overwrite=true --retry-wait=5 --max-tries=10 -d {shm_workspace} -o {direct_file} {aria_quiet_flags} {aria2_headers} '{url}'"
+                            if DEBUG: print(f"  [DIRECT] Fetching: {url}")
+                            subprocess.run(aria_cmd, shell=True, check=True, capture_output=not DEBUG)
+                            extract_cmd = f"tar -I 'pigz -p {NPROC} -b 256' -x --record-size=1M -f {archive_path} -C {path} {strip}"
+                            subprocess.run(extract_cmd, shell=True, check=True)
                     
                     duration = time.time() - start_time
                     print(f"Synced {name} successfully! ({duration:.2f}s)")
