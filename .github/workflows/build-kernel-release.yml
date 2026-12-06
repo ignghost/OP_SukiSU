@@ -265,56 +265,39 @@ jobs:
           ksu_type=$(echo "$ksu_options_normalized" | jq -r '.[0].type')
           ksu_ref=$(echo "$ksu_options_normalized" | jq -r '.[0].hash')
           
-          KSU_REPO_OWNER="SukiSU-Nova"
-          KSU_REPO_NAME="SukiSU-Nova"
-          
-          HEAD_REF="refs/heads/${ksu_ref}"
-          TAG_REF="refs/tags/${ksu_ref}"
-          
-          QUERY='query($owner: String!, $name: String!, $headRef: String!, $tagRef: String!, $objRef: String!) {
-            repository(owner: $owner, name: $name) {
-              hb: ref(qualifiedName: $headRef) { t: target { ... on Commit { o: oid } } }
-              ht: ref(qualifiedName: $tagRef) { t: target { ... on Commit { o: oid } } }
-              ho: object(expression: $objRef) { ... on Commit { o: oid } }
-            }
-          }'
-          
-          MAX_RETRIES=3
-          RETRY_COUNT=0
-          RETRY_DELAY=5 # Seconds to wait between retries
-          
-          echo "Resolving $ksu_type hash ($ksu_ref)..."
-          
-          until [ $RETRY_COUNT -ge $MAX_RETRIES ]; do
-            RESULT=$(gh api graphql -f query="$QUERY" -f owner="$KSU_REPO_OWNER" -f name="$KSU_REPO_NAME" -f headRef="$HEAD_REF" -f tagRef="$TAG_REF" -f objRef="$ksu_ref" 2>/dev/null)
-            EXIT_CODE=$?
-            
-            if [ $EXIT_CODE -eq 0 ] && [ ! -z "$RESULT" ]; then
-              echo "  ✅ API Success"
-              break
+          # Resolve SukiSU Nova refs against the same upstream repository used by setup.sh.
+          # The GitHub mirror can lag behind the official repository and return stale SHAs.
+          KSU_SOURCE_REPO="https://git.zako.shirkneko.top:20004/shirkneko/SukiSU"
+
+          echo "Resolving $ksu_type ref ($ksu_ref) from official SukiSU Nova source..."
+          if [[ "$ksu_ref" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            # An explicit commit hash is an intentional pin; preserve it.
+            resolved_sha="${ksu_ref,,}"
+          else
+            if ! REMOTE_REFS="$(git ls-remote --exit-code "$KSU_SOURCE_REPO" \
+              "refs/heads/$ksu_ref" "refs/tags/$ksu_ref" "refs/tags/$ksu_ref^{}" 2>&1)"; then
+              echo "::error::Could not resolve '$ksu_ref' from official SukiSU Nova repository."
+              echo "$REMOTE_REFS"
+              exit 1
             fi
-            
-            RETRY_COUNT=$((RETRY_COUNT + 1))
-            echo "::warning::API failed (Attempt $RETRY_COUNT/$MAX_RETRIES). Retrying in ${RETRY_DELAY}s..."
-            sleep $RETRY_DELAY
-          done
-          
-          if [ $RETRY_COUNT -eq $MAX_RETRIES ]; then
-            echo "::error::GitHub API unreachable. Cannot validate $ksu_ref"
+
+            resolved_sha="$(awk -v branch="refs/heads/$ksu_ref" -v tag="refs/tags/$ksu_ref" \
+              '$2 == branch { print $1; found=1; exit } \
+               $2 == tag"^{}" { peeled=$1 } \
+               $2 == tag { tagged=$1 } \
+               END { if (!found) { if (peeled != "") print peeled; else if (tagged != "") print tagged } }' \
+              <<< "$REMOTE_REFS")"
+          fi
+
+          if [[ ! "$resolved_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Ref/commit '$ksu_ref' did not resolve to a valid commit in the official SukiSU Nova repository."
             exit 1
           fi
-          
-          resolved_sha=$(echo "$RESULT" | jq -r '.data.repository | (.hb.t.o // .ht.t.o // .ho.o // "unknown")')
-          
-          if [ "$resolved_sha" == "unknown" ]; then
-            echo "::error::Ref/Hash '$ksu_ref' does not exist in $KSU_REPO_OWNER/$KSU_REPO_NAME"
-            exit 1
-          fi
-          
-          echo "  ✅ Resolved: $ksu_type/$ksu_ref → $resolved_sha"
+
+          echo "  Resolved official SukiSU Nova ref: $ksu_ref -> $resolved_sha"
           echo "ksu_resolved_hash=$resolved_sha" >> "$GITHUB_OUTPUT"
-          
-          merged_matrix=$(echo "$merged_matrix" | jq  --arg resolved_sha "$resolved_sha" 'map(.ksu_resolved_hash = $resolved_sha)')
+
+          merged_matrix=$(echo "$merged_matrix" | jq --arg resolved_sha "$resolved_sha" 'map(.ksu_resolved_hash = $resolved_sha)')
           
           SUSFS_REPO="https://gitlab.com/simonpunk/susfs4ksu.git"
           GITLAB_PROJECT_PATH="simonpunk/susfs4ksu"
