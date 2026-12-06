@@ -743,6 +743,26 @@ exit 1
 }
 
 
+# Remove the obsolete ksud stop-hook call independently of the execveat API
+# variant. SUSFS may leave this call in either the KernelSU source tree or the
+# common/drivers mirror, even when ksud_integration.c does not match the newer
+# SukiSU signature used by the execveat compatibility fixer above.
+fix_ksu_stop_ksud_execve_hook() {
+  local root="$1"
+  local init_c="$root/core/init.c"
+  [ -f "$init_c" ] || return 0
+
+  if grep -RqsE '^[[:space:]]*(static[[:space:]]+)?(void|int|bool)[[:space:]]+ksu_stop_ksud_execve_hook[[:space:]]*\(' \
+      "$root" --include='*.c' --include='*.h' 2>/dev/null; then
+    echo "Keeping ksu stop-hook call: implementation/prototype exists under $root"
+  else
+    if grep -qE '^[[:space:]]*ksu_stop_ksud_execve_hook[[:space:]]*\([[:space:]]*\)[[:space:]]*;' "$init_c"; then
+      sed -i '/^[[:space:]]*ksu_stop_ksud_execve_hook[[:space:]]*([[:space:]]*)[[:space:]]*;/d' "$init_c"
+      echo "Removed undeclared ksu_stop_ksud_execve_hook() from $init_c"
+    fi
+  fi
+}
+
 fix_sukisu_forced_execveat_link_symbols() {
   local base="$1"
   [ -d "$base" ] || return 0
@@ -798,6 +818,33 @@ if c.is_file():
                 header = header.rstrip() + "\n\n" + proto + "\n"
             h.write_text(header)
             print("Aligned ksud.h with the existing SukiSU execve handler API")
+
+# The SUSFS compatibility patch can add this stop-hook call to core/init.c,
+# although the selected SukiSU revision does not implement or declare the hook.
+# Remove only the orphan call; retain it automatically if this SukiSU tree has
+# a real declaration/implementation (for example, a future upstream revision).
+        init_c = base / "core/init.c"
+        if init_c.is_file():
+            has_stop_hook = False
+            for candidate in base.rglob("*"):
+                if candidate.suffix not in (".c", ".h") or not candidate.is_file():
+                    continue
+                try:
+                    candidate_text = candidate.read_text(errors="replace")
+                except OSError:
+                    continue
+                if re.search(r"\b(?:static\s+)?(?:void|int|bool)\s+ksu_stop_ksud_execve_hook\s*\(", candidate_text):
+                    has_stop_hook = True
+                    break
+            if not has_stop_hook:
+                init_source = init_c.read_text()
+                init_source, removed = re.subn(
+                    r"^[ \t]*ksu_stop_ksud_execve_hook\s*\(\s*\)\s*;[ \t]*\n",
+                    "", init_source, flags=re.M,
+                )
+                if removed:
+                    init_c.write_text(init_source)
+                    print(f"Removed {removed} undeclared SukiSU stop-hook call(s) from {init_c}")
         print("Removed the incompatible upstream-only ksud stop-hook call")
 PYKSUD
   # Hard fallback: fix wrong ksu_handle_execveat_init stub signature in ksud_integration.c.
@@ -1512,6 +1559,7 @@ fix_sukisu_app_profile_c        "kernel/policy/app_profile.c"
 fix_sukisu_dispatch_c           "kernel/supercall/dispatch.c"
 fix_sukisu_sucompat_api         "kernel"
 fix_sukisu_forced_execveat_link_symbols "kernel"
+fix_ksu_stop_ksud_execve_hook "$KSU_FOLDER/kernel"
 fix_sukisu_syscall_event_bridge "kernel/hook/syscall_event_bridge.c"
 fix_sukisu_linker_symbols
 
@@ -1576,6 +1624,7 @@ fix_sukisu_app_profile_c        "drivers/kernelsu/policy/app_profile.c"
 fix_sukisu_dispatch_c           "drivers/kernelsu/supercall/dispatch.c"
 fix_sukisu_sucompat_api         "drivers/kernelsu"
 fix_sukisu_forced_execveat_link_symbols "drivers/kernelsu"
+fix_ksu_stop_ksud_execve_hook "$COMMON_KERNEL_FOLDER/drivers/kernelsu"
 fix_sukisu_syscall_event_bridge "drivers/kernelsu/hook/syscall_event_bridge.c"
 fix_sukisu_linker_symbols
 
@@ -2150,6 +2199,16 @@ fi
 echo "Running final SukiSU targeted safety sweep..."
 
 if [ -f drivers/kernelsu/core/init.c ]; then
+  # SUSFS may reintroduce this obsolete call after the earlier compatibility
+  # pass. The selected SukiSU init.c does not declare this hook, so remove the
+  # standalone invocation from the exact tree that the compiler builds.
+  sed -i '/^[[:space:]]*ksu_stop_ksud_execve_hook[[:space:]]*([[:space:]]*)[[:space:]]*;[[:space:]]*$/d' drivers/kernelsu/core/init.c
+
+  if grep -nE '^[[:space:]]*ksu_stop_ksud_execve_hook[[:space:]]*\([[:space:]]*\)[[:space:]]*;' drivers/kernelsu/core/init.c; then
+    echo "::error::Could not remove obsolete ksu_stop_ksud_execve_hook() call from drivers/kernelsu/core/init.c"
+    exit 1
+  fi
+
   if grep -nE 'ksu_init_symbol_resolver[[:space:]]*\(|ksu_spoof_version[[:space:]]*\(' drivers/kernelsu/core/init.c; then
 echo "::error::Unsupported SukiSU call still exists in drivers/kernelsu/core/init.c"
 exit 1
